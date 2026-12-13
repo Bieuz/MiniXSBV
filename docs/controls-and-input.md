@@ -37,6 +37,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **MiniXS Settings Menu** | **`F1`** / **`F10`** | — |
 | **MiniXS Performance Overlay** | **`F3`** | — |
 | **Full-Res Backbuffer Screenshot** | **`F12`** | — |
+| **Analog Trigger Keys (minigames)** | **`F11`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 - **Screenshots (`F12`):** Press `F12` at any time (with either KB+M or a controller active, with or without the `F1`/`F3`/`F10` overlays visible) to capture the full-resolution D3D12 swapchain backbuffer losslessly to `%LOCALAPPDATA%\victory\screenshots\minixs-YYYYMMDD-HHMMSS.png` (override via `LARP_SCREENSHOT_DIR`).
@@ -58,6 +59,14 @@ These require the supported console build (checked at start) and change nothing 
 Mouse movement normally feeds the right stick as a *speed* (it springs back to the center about 40 ms after the mouse stops) or, with `LARP_MOUSE_CAMERA=direct`, the camera only; the move keys give the left stick eight full-length directions. Minigames that want a stick *held* at an angle, pushed part-way, or turned round smoothly are hard that way.
 
 `left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`, the side buttons): hold the key and move the mouse; that stick follows the mouse like a thumb on the stick, stays where you leave it while the key is held, and recenters on release. Circling the mouse turns the stick round its rim. The camera pauses while a drag key is held. `stick_drag_range` (mouse counts from center to a full stick, default 400; `LARP_STICK_DRAG_RANGE`) sets how far to move. A side button bound to a drag no longer presses `LB` / `RB` (`Tab` / `Q` still do in the Classic PC profile).
+
+### Analog Trigger Keys (`F11`)
+A key presses a trigger all the way, but some minigames want a trigger held part of the way (such as the safe drill, which wants both triggers held at different pressures). **`F11`** turns analog trigger keys on (a system sound plays, and a different one when turned off). While on:
+- the **move right / move left** keys (`D` / `A` by default) raise and lower the **left trigger**, and the **D-pad up / down** keys (`Up` / `Down`, also `1` / `2`) raise and lower the **right trigger**;
+- each trigger stays where it is left when no key is held;
+- those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.
+
+A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off and releases both triggers. They are off at every start.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:

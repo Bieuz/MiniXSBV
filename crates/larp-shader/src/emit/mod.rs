@@ -217,10 +217,11 @@ thread_local! {
     pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `LARP_W32_BARRIER_OPT` (default ON on Wave32 hosts; `0`/`off`/`false`/`no` disables):
+/// `LARP_W32_BARRIER_OPT` (opt-in `1`/`on`/`true`/`yes`, default OFF on Wave32 hosts):
 /// Wave32 lowering-level LDS synchronization coalescing and hardened `lane_uniform`
 /// first-lane read elision (ported from upstream `larpcity/larp` PR #772, GPL-3.0-or-later).
-/// Always `false` on Wave64 hosts.
+/// Always `false` on Wave64 hosts. Kept opt-in until upstream #772 merges and passes
+/// multi-generation NVIDIA stability testing.
 pub fn w32_barrier_opt() -> bool {
     if !host_uses_wave32() {
         return false;
@@ -230,16 +231,16 @@ pub fn w32_barrier_opt() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| lower::parse_bool_env("LARP_W32_BARRIER_OPT").unwrap_or(true))
+    *ON.get_or_init(|| lower::parse_bool_env("LARP_W32_BARRIER_OPT").unwrap_or(false))
 }
 
-/// `LARP_SELECTIVE_SKIPS` (default ON; `0`/`off`/`false`/`no` disables):
+/// `LARP_SELECTIVE_SKIPS` (opt-in `1`/`on`/`true`/`yes`, default OFF):
 /// strips only the `s_cbranch_execz` skips and early-outs that actually guard cross-lane /
 /// shared-memory ops blocking lowering (`ir::without_skips_for`), keeping unrelated per-lane
 /// skips intact so inactive waves still skip dead work.
 pub fn selective_skips_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| lower::parse_bool_env("LARP_SELECTIVE_SKIPS").unwrap_or(true))
+    *ON.get_or_init(|| lower::parse_bool_env("LARP_SELECTIVE_SKIPS").unwrap_or(false))
 }
 
 /// `LARP_LOOP_LIMIT_KEEP=1` (off by default; part of the shader cache's key, [`crate::SWITCHES`]):

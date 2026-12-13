@@ -11,6 +11,10 @@
 //!   Raw Input look does not stall at the window edges
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
+//! - `F11`: analog trigger keys for minigames that want a trigger held part of the
+//!   way (the safe drill): the move right / left keys raise and lower the left
+//!   trigger, the D-pad up / down keys the right one, and each stays where it is left
+//!   (ported from upstream `larpcity/larp` PR #1579 by `fuloskop`, GPL-3.0-or-later)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -85,6 +89,88 @@ static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 /// scope, wheel up/down sends D-pad Up/Down zoom notches (`super::scopezoom`).
 static SCOPE_WHEEL_ZOOM: AtomicBool = AtomicBool::new(true);
 static SCOPE_ZOOM: Mutex<ScopeZoom> = Mutex::new(ScopeZoom::new());
+
+/// Analog trigger keys, `F11` (off at each start), for minigames that want
+/// a trigger held part of the way, such as the safe drill, which wants both
+/// triggers held at different pressures. While on, each trigger is a level
+/// that stays where it is left: the move right / move left keys raise and
+/// lower the left trigger, the D-pad up / down keys the right one. Those
+/// keys then move no stick and press no D-pad, and the mouse buttons press
+/// no trigger. `F11` again: off, both levels back to zero.
+/// Ported from upstream `larpcity/larp` PR #1579 by `fuloskop` (GPL-3.0-or-later).
+static ANALOG_TRIGGERS: AtomicBool = AtomicBool::new(false);
+/// How long a held key takes to move a trigger all the way, from released to
+/// fully pressed or back.
+const ANALOG_TRIGGER_SWING_MS: f32 = 800.0;
+
+struct TriggerLevels {
+    left: f32,
+    right: f32,
+    last: Option<Instant>,
+}
+
+const TRIGGERS_RELEASED: TriggerLevels = TriggerLevels {
+    left: 0.0,
+    right: 0.0,
+    last: None,
+};
+static TRIGGER_LEVELS: Mutex<TriggerLevels> = Mutex::new(TRIGGERS_RELEASED);
+
+fn move_trigger_level(level: f32, dir: i32, dt: f32, swing_ms: f32) -> f32 {
+    (level + dir.signum() as f32 * dt * 1000.0 / swing_ms).clamp(0.0, 1.0)
+}
+
+fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32) {
+    let dpad = |bit: u32| {
+        cfg.buttons
+            .iter()
+            .any(|&(vk, b)| b == bit && bound_vk_held(keys, mb, vk))
+    };
+    let pair = |up: bool, down: bool| i32::from(up) - i32::from(down);
+    let left = pair(
+        bound_vk_held(keys, mb, cfg.move_right),
+        bound_vk_held(keys, mb, cfg.move_left),
+    );
+    (left, pair(dpad(UP), dpad(DOWN)))
+}
+
+fn step_trigger_levels(
+    s: &mut TriggerLevels,
+    dirs: (i32, i32),
+    now: Instant,
+    swing_ms: f32,
+) -> (f32, f32) {
+    let dt = s
+        .last
+        .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32())
+        .min(0.1);
+    s.last = Some(now);
+    s.left = move_trigger_level(s.left, dirs.0, dt, swing_ms);
+    s.right = move_trigger_level(s.right, dirs.1, dt, swing_ms);
+    (s.left, s.right)
+}
+
+fn analog_trigger_levels(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (f32, f32) {
+    let dirs = analog_trigger_dirs(cfg, keys, mb);
+    let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    step_trigger_levels(&mut s, dirs, Instant::now(), ANALOG_TRIGGER_SWING_MS)
+}
+
+fn toggle_analog_triggers() -> bool {
+    let on = !ANALOG_TRIGGERS.fetch_xor(true, Ordering::SeqCst);
+    *TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = TRIGGERS_RELEASED;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
+        // SAFETY: plays a system sound asynchronously; no pointers.
+        unsafe {
+            MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
+        }
+    }
+    tracing::info!(on, "mouse: analog trigger keys toggled (F11)");
+    on
+}
 /// Keyboard layout mode (`keyboard_layout` in `controls.ini` / `LARP_KEYBOARD_LAYOUT`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -3614,6 +3700,9 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
+                } else if wparam == 0x7A /* VK_F11 */ {
+                    toggle_analog_triggers();
+                    return true;
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
                 {
@@ -4159,6 +4248,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut left_x,
             &mut left_y,
         );
+    }
+
+    // Analog trigger keys (F11): the triggers are the keys' levels, and the
+    // keys that move them press no D-pad and move no stick.
+    if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
+        buttons &= !(UP | DOWN);
+        left_x = 0.0;
+        (left_trigger, right_trigger) = analog_trigger_levels(&cfg, keys, mb);
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -6259,5 +6356,81 @@ mod tests {
         let other = 0x5678usize as windows_sys::Win32::Foundation::HWND;
         assert!(!handle_window_message(other, windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP, 0, 0));
         assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_trigger_level_moves_at_the_swing_rate_and_stays_where_it_is_left() {
+        assert!((move_trigger_level(0.0, 1, 0.4, 800.0) - 0.5).abs() < 1e-6);
+        assert!((move_trigger_level(0.5, -1, 0.2, 800.0) - 0.25).abs() < 1e-6);
+        assert_eq!(move_trigger_level(0.9, 1, 0.4, 800.0), 1.0);
+        assert_eq!(move_trigger_level(0.1, -1, 0.4, 800.0), 0.0);
+        assert_eq!(move_trigger_level(0.37, 0, 0.5, 800.0), 0.37);
+    }
+
+    #[test]
+    fn analog_trigger_keys_follow_the_move_and_dpad_bindings() {
+        let dirs = |cfg: &Bindings, held: &[u8]| {
+            let keys: Vec<KeyState> = held.iter().map(|&vk| ks(vk)).collect();
+            analog_trigger_dirs(cfg, &keys, 0)
+        };
+        let cfg = build_bindings(&HashMap::new());
+        assert_eq!(dirs(&cfg, b"D"), (1, 0));
+        assert_eq!(dirs(&cfg, b"A"), (-1, 0));
+        assert_eq!(dirs(&cfg, &[0x26]), (0, 1)); // Up
+        assert_eq!(dirs(&cfg, &[0x28]), (0, -1)); // Down
+        assert_eq!(dirs(&cfg, b"AD"), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'W', b'S', 0x25, 0x27]), (0, 0));
+        assert_eq!(dirs(&cfg, &[]), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'A', 0x28]), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x28]), (1, -1));
+        assert_eq!(dirs(&cfg, &[b'A', b'D', 0x26]), (0, 1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26, 0x28]), (1, 0));
+
+        let rebound = "move_left = J\nmove_right = L\ndpad_up = I\ndpad_down = K\n";
+        let cfg = build_bindings(&parse_ini_text(rebound));
+        assert_eq!(dirs(&cfg, b"LI"), (1, 1));
+        assert_eq!(dirs(&cfg, b"JK"), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (0, 0));
+
+        let cfg = build_bindings(&parse_ini_text("dpad_up = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (0, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+
+        let cfg = build_bindings(&parse_ini_text("move_right = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        assert_eq!(dirs(&cfg, b"D"), (0, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(b'A')], MB_X1), (0, 0));
+    }
+
+    #[test]
+    fn trigger_levels_ramp_on_their_own_and_stay_while_no_key_moves_them() {
+        let close = |got: f32, want: f32| assert!((got - want).abs() < 1e-4, "{got} != {want}");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut s = TRIGGERS_RELEASED;
+        assert_eq!(step_trigger_levels(&mut s, (1, 1), at(0), 800.0), (0.0, 0.0));
+        for ms in [100, 200, 300, 400] {
+            step_trigger_levels(&mut s, (1, 1), at(ms), 800.0);
+        }
+        close(s.left, 0.5);
+        close(s.right, 0.5);
+        step_trigger_levels(&mut s, (0, 1), at(500), 800.0);
+        close(s.left, 0.5);
+        close(s.right, 0.625);
+        step_trigger_levels(&mut s, (1, -1), at(600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        step_trigger_levels(&mut s, (0, 0), at(60_600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        step_trigger_levels(&mut s, (1, 0), at(120_600), 800.0);
+        close(s.left, 0.75);
+        close(s.right, 0.5);
+        for ms in (120_700..=122_000).step_by(100) {
+            step_trigger_levels(&mut s, (1, -1), at(ms), 800.0);
+        }
+        assert_eq!((s.left, s.right), (1.0, 0.0));
     }
 }

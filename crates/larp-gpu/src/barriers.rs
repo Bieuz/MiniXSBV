@@ -249,16 +249,40 @@ pub(crate) fn is_read_layout(layout: u32) -> bool {
     )
 }
 
+/// `LARP_PRESERVE_SR_LAYOUT` (opt-in `1`/`on`/`true`/`yes`, default OFF):
+/// when enabled, preserves `LAYOUT_SHADER_RESOURCE` / `LAYOUT_DIRECT_SHADER_RESOURCE`
+/// instead of widening read-only shader layouts to `LAYOUT_GENERIC_READ` with
+/// `ACCESS_COPY_SOURCE` / `SYNC_COPY` (upstream `larpcity/larp` PR #5502,
+/// GPL-3.0-or-later). Kept opt-in by default to avoid AMD/RADV compressed-layout
+/// corruption and cross-vendor barrier-transition TDRs.
+fn preserve_sr_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_PRESERVE_SR_LAYOUT")
+            .and_then(|v| v.to_str().map(|s| s.trim().to_ascii_lowercase()))
+            .is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("barriers: preserving LAYOUT_SHADER_RESOURCE (LARP_PRESERVE_SR_LAYOUT=1)");
+        }
+        on
+    })
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
-///
-/// Preserves `LAYOUT_SHADER_RESOURCE` and `LAYOUT_DIRECT_SHADER_RESOURCE`
-/// (keeping GPU DCC/HTILE compression intact); compute-queue layouts remap
-/// to their matching direct/common layouts without forcing `GENERIC_READ`
-/// or `COPY_SOURCE` (adapted from upstream larp PR #5502, GPL-3.0-or-later).
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_with(layout, access, sync, depth_unordered, preserve_sr_layout())
+}
+
+fn side_with(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    preserve_sr: bool,
+) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -275,8 +299,29 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         LAYOUT_COMPUTE_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, access, sync),
         LAYOUT_COMPUTE_COPY_SOURCE => (LAYOUT_COPY_SOURCE, access, sync),
         LAYOUT_COMPUTE_COPY_DEST => (LAYOUT_COPY_DEST, access, sync),
-        LAYOUT_COMPUTE_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, access, sync),
-        LAYOUT_COMPUTE_GENERIC_READ => (LAYOUT_GENERIC_READ, access, sync),
+        LAYOUT_COMPUTE_SHADER_RESOURCE if preserve_sr => (LAYOUT_SHADER_RESOURCE, access, sync),
+        LAYOUT_COMPUTE_GENERIC_READ if preserve_sr => (LAYOUT_GENERIC_READ, access, sync),
+        LAYOUT_SHADER_RESOURCE
+        | LAYOUT_DIRECT_SHADER_RESOURCE
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_DIRECT_GENERIC_READ
+        | LAYOUT_COMPUTE_SHADER_RESOURCE
+        | LAYOUT_COMPUTE_GENERIC_READ
+            if !preserve_sr =>
+        {
+            let layout = match layout {
+                LAYOUT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE | LAYOUT_COMPUTE_GENERIC_READ => {
+                    LAYOUT_GENERIC_READ
+                }
+                LAYOUT_DIRECT_SHADER_RESOURCE => LAYOUT_DIRECT_GENERIC_READ,
+                _ => layout,
+            };
+            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+                (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
+            } else {
+                (layout, access, sync)
+            }
+        }
         _ => (layout, access, sync),
     }
 }
@@ -1945,20 +1990,39 @@ mod tests {
             side(LAYOUT_COMPUTE_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false),
             (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING)
         );
+        // Default (`LARP_PRESERVE_SR_LAYOUT` unset): widen shader-resource read layouts to
+        // GENERIC_READ with COPY_SOURCE / SYNC_COPY so layer copies never clash with compressed SR layouts.
         assert_eq!(
-            side(LAYOUT_COMPUTE_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            side_with(LAYOUT_COMPUTE_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, 0x10, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, 0x10 | SYNC_COPY)
+        );
+        assert_eq!(
+            side_with(LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, 0x10, false, false),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, 0x10 | SYNC_COPY)
+        );
+        assert_eq!(
+            side_with(LAYOUT_COMPUTE_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+        // Opt-in (`LARP_PRESERVE_SR_LAYOUT=1`, #5502): preserve SHADER_RESOURCE layouts intact.
+        assert_eq!(
+            side_with(LAYOUT_COMPUTE_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
             (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING)
         );
         assert_eq!(
-            side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, 0x10, false),
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, 0x10, false, true),
             (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, 0x10)
         );
         assert_eq!(
-            side(LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, 0x10, false),
+            side_with(LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, 0x10, false, true),
             (LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, 0x10)
         );
         assert_eq!(
-            side(LAYOUT_COMPUTE_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            side_with(LAYOUT_COMPUTE_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
             (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING)
         );
         // resolve_layouts_for_read_copy preserves submitted read layouts and falls back on stale writes.
