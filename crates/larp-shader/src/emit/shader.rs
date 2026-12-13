@@ -98,6 +98,50 @@ pub const fn is_direct_constant_slot(slot: u8) -> bool {
     slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
 }
 
+/// Where the bytes a root SRV of a table's constant view reads lie
+/// (`larp-gpu`'s `draw::Constants`), for [`direct_plan`].
+/// Adapted from `RiceDee/larp` (`f5fc1751`, resolving `larpcity/larp#3458`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectSource {
+    /// In the heap view of the card buffer: a list reads on to the buffer's end there.
+    Heap,
+    /// A host copy's bytes on the card, or a point-in-list copy of them: title memory
+    /// may not have them yet.
+    Card,
+    /// Bytes the CPU fills from title memory.
+    Cpu,
+}
+
+/// How a root SRV of a table's constant view reads `end` bytes ([`direct_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPlan {
+    /// At the view's bytes where they lie.
+    InPlace,
+    /// A copy of the view's first `copy` bytes, then zeros up to `end`: made on the
+    /// card for bytes on the card (`on_card`), filled from title memory otherwise.
+    Padded { copy: u64, on_card: bool },
+}
+
+/// How a root SRV of a table's constant view of `size` bytes reads the `end` bytes its
+/// shader reads, `room` bytes lying in its buffer from the view's first. A root SRV has
+/// no bounds, so it must read what the view's raw view in a list reads (`larp-gpu`'s
+/// `raw_at`): the view's bytes on to its size rounded up to 256, and zeros past that; in
+/// the heap view, on to the buffer's end. In place where every byte read is one of
+/// those; else a copy of the view's bytes with zeros after them.
+pub fn direct_plan(source: DirectSource, room: u64, size: u32, end: u32) -> DirectPlan {
+    let (size, end) = (u64::from(size), u64::from(end));
+    let readable = match source {
+        DirectSource::Heap => room,
+        DirectSource::Card | DirectSource::Cpu => room.min(size.next_multiple_of(256)),
+    };
+    if end <= readable {
+        return DirectPlan::InPlace;
+    }
+    // (Past the heap view's end only: all the buffer has left, as the list read it.)
+    let copy = if source == DirectSource::Heap { room } else { size.min(end) };
+    DirectPlan::Padded { copy, on_card: source != DirectSource::Cpu }
+}
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
@@ -1600,6 +1644,67 @@ mod op_fast_path_tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Read {
+        Byte,
+        Zero,
+        Undefined,
+    }
+
+    fn differs(plan: DirectPlan, source: DirectSource, room: u64, size: u32, end: u32) -> Option<u64> {
+        let (size, end) = (u64::from(size), u64::from(end));
+        let reach = if source == DirectSource::Heap { room } else { room.min(size.next_multiple_of(256)) };
+        let listed = |x| if x < reach { Read::Byte } else { Read::Zero };
+        let planned = |x| match plan {
+            DirectPlan::InPlace if x < room => Read::Byte,
+            DirectPlan::InPlace => Read::Undefined,
+            DirectPlan::Padded { copy, .. } if x < copy => Read::Byte,
+            DirectPlan::Padded { .. } => Read::Zero,
+        };
+        let marks = [0, size, size.next_multiple_of(256), room, end];
+        let mut at: Vec<u64> = marks.iter().flat_map(|&m| [m.saturating_sub(1), m]).filter(|&x| x < end).collect();
+        at.sort_unstable();
+        at.into_iter().find(|&x| {
+            planned(x) != listed(x)
+                && !(planned(x) == Read::Zero && (size..reach).contains(&x) && source != DirectSource::Heap)
+        })
+    }
+
+    #[test]
+    fn a_root_srv_of_a_constant_view_is_planned_to_read_what_a_list_reads() {
+        use DirectSource::{Card, Cpu, Heap};
+        let old_plan = |source, room: u64, size: u32, end: u32| {
+            let reach = if source == Cpu { room.min(u64::from(size).next_multiple_of(256)) } else { room };
+            if u64::from(end) <= reach {
+                DirectPlan::InPlace
+            } else {
+                DirectPlan::Padded { copy: u64::from(size.min(end)), on_card: false }
+            }
+        };
+        let mut old_differs = 0;
+        for source in [Heap, Card, Cpu] {
+            for size in [4u32, 16, 252, 256, 260, 512, 4096, 65536] {
+                for end in [4u32, 16, 256, 260, 512, 516, 4096, 65536] {
+                    let rounded = u64::from(size).next_multiple_of(256);
+                    for room in [rounded, rounded + 256, 1 << 20] {
+                        let plan = direct_plan(source, room, size, end);
+                        assert_eq!(differs(plan, source, room, size, end), None, "{source:?} {room} {size} {end}: {plan:?}");
+                        if let DirectPlan::Padded { copy, on_card } = plan {
+                            assert!(copy <= room && copy <= u64::from(end), "{source:?} {room} {size} {end}: {plan:?}");
+                            assert_eq!(on_card, source != Cpu);
+                        }
+                        old_differs += usize::from(differs(old_plan(source, room, size, end), source, room, size, end).is_some());
+                    }
+                }
+            }
+        }
+        assert!(old_differs > 0, "the check must distinguish the old unbounded card plan from list reads");
+        assert_eq!(direct_plan(Card, 1 << 20, 512, 48), DirectPlan::InPlace);
+        assert_eq!(direct_plan(Card, 1 << 20, 16, 512), DirectPlan::Padded { copy: 16, on_card: true });
+        assert_eq!(direct_plan(Cpu, 1 << 20, 16, 512), DirectPlan::Padded { copy: 16, on_card: false });
+        assert_eq!(direct_plan(Heap, 1 << 20, 16, 512), DirectPlan::InPlace);
     }
 }
 

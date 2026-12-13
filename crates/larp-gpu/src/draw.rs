@@ -481,6 +481,8 @@ pub(crate) struct State {
     memo: Memo,
     /// Where the host list's root SRVs of table constant views read ([`DirectMemo`]).
     direct: DirectMemo,
+    /// How often the title filled or bound another table at a root slot ([`Self::set_table`]).
+    fills: u64,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -1815,11 +1817,6 @@ fn table_constants(
     Some(Constants::At(buffer.to_owned(), offset, false))
 }
 
-fn constants_in_place(width: u64, offset: u64, filled: Option<u32>) -> u64 {
-    let room = width.saturating_sub(offset);
-    filled.map_or(room, |size| room.min(u64::from(size).next_multiple_of(256)))
-}
-
 fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
     match *view {
         View::Constant(address, size) => Some((address, size)),
@@ -1828,23 +1825,37 @@ fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
     }
 }
 
+/// The most answers a [`DirectMemo`] holds: at one more it is emptied.
+const DIRECT_MEMO_MOST: usize = 1 << 12;
+
+/// Where a host list's root SRVs of table constant views read
+/// ([`State::direct_constants`]), by `(address, size, end)`: resolved once per
+/// list refresh epoch (`HostList::refresh_key`), emptied at another list, reset,
+/// or when full. A card-copy snapshot (`Constants::Copied` or padded card copy)
+/// is kept until the title fills or binds another table (`fills`, `State::set_table`),
+/// preventing per-draw card-copy/barrier churn and 1 MiB slab exhaustion.
 #[derive(Default)]
 struct DirectMemo {
     list: (u64, u64),
-    at: crate::host::FastMap<(u64, u32, u32), Option<u64>>,
+    /// The answer, and for a snapshot the `fills` it was made at plus one (else 0).
+    at: crate::host::FastMap<(u64, u32, u32), (Option<u64>, u64)>,
 }
 
 impl DirectMemo {
-    fn get(&mut self, list: (u64, u64), key: (u64, u32, u32)) -> Option<Option<u64>> {
+    fn get(&mut self, list: (u64, u64), fills: u64, key: (u64, u32, u32)) -> Option<Option<u64>> {
         if self.list != list {
             self.list = list;
             self.at.clear();
         }
-        self.at.get(&key).copied()
+        let &(gpu, made) = self.at.get(&key)?;
+        (made == 0 || made == fills + 1).then_some(gpu)
     }
 
-    fn put(&mut self, key: (u64, u32, u32), gpu: Option<u64>) {
-        self.at.insert(key, gpu);
+    fn put(&mut self, key: (u64, u32, u32), gpu: Option<u64>, snapshot: Option<u64>) {
+        if self.at.len() >= DIRECT_MEMO_MOST {
+            self.at.clear();
+        }
+        self.at.insert(key, (gpu, snapshot.map_or(0, |fills| fills + 1)));
     }
 }
 
@@ -2742,6 +2753,7 @@ impl State {
             scratch,
             memo,
             direct,
+            fills,
             input_vertex,
             input_index,
             input_copies,
@@ -2816,6 +2828,7 @@ impl State {
         memo.clear();
         direct.list = (0, 0);
         direct.at.clear();
+        *fills = 0;
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -3114,8 +3127,10 @@ impl State {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            self.fills += 1;
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            self.fills += 1;
         }
         set(self.roots(compute), slot, Root::Table(handle));
     }
@@ -4275,18 +4290,17 @@ impl State {
             return None;
         }
         let key = (address, size, d.end);
-        if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
+        if let Some(gpu) = self.direct.get(list.refresh_key(), self.fills, key) {
             return gpu;
         }
         let at = table_constants(list, host, &mut self.memo, address, size);
-        let keep = !matches!(at, Some(Constants::Copied(..)));
-        let gpu = at.and_then(|at| self.direct_place(list, d, at, address, size));
-        if gpu.is_none() {
+        let placed = at.and_then(|at| self.direct_place(list, d, at, address, size));
+        if placed.is_none() {
             once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
         }
-        if keep {
-            self.direct.put(key, gpu);
-        }
+        let gpu = placed.map(|p| p.0);
+        // A copy on the card is of the bytes where the list stands ([`DirectMemo`]).
+        self.direct.put(key, gpu, placed.is_some_and(|p| p.1).then_some(self.fills));
         gpu
     }
 
@@ -4297,8 +4311,9 @@ impl State {
         at: Constants,
         address: u64,
         size: u32,
-    ) -> Option<u64> {
-        let (buffer, offset, filled) = match at {
+    ) -> Option<(u64, bool)> {
+        use larp_shader::emit::{DirectPlan, DirectSource, direct_plan};
+        let (buffer, offset, source, snapshot) = match at {
             Constants::InHeap(units) => {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4322,28 +4337,31 @@ impl State {
                         },
                     );
                 }
-                (crate::heapfeed::card_buffer()?.0, u64::from(units) * 16, None)
+                (crate::heapfeed::card_buffer()?.0, u64::from(units) * 16, DirectSource::Heap, false)
             }
-            Constants::At(buffer, offset, card) => (buffer, offset, (!card).then_some(size)),
-            Constants::Copied(buffer, offset) => (buffer, offset, None),
+            Constants::At(buffer, offset, true) => (buffer, offset, DirectSource::Card, false),
+            Constants::At(buffer, offset, false) => (buffer, offset, DirectSource::Cpu, false),
+            Constants::Copied(buffer, offset) => (buffer, offset, DirectSource::Card, true),
         };
         let end = u64::from(d.end);
         // SAFETY: a live buffer.
         let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
-        if end <= constants_in_place(width, offset, filled) {
-            return Some(gpu + offset);
+        match direct_plan(source, width.saturating_sub(offset), size, d.end) {
+            DirectPlan::InPlace => Some((gpu + offset, snapshot)),
+            DirectPlan::Padded { copy, on_card: false } => {
+                once!("table constant view: its root SRV is read past what a list read in place, it is filled with zeros after");
+                let (gpu, to) = list.scratch(end)?;
+                // SAFETY: `end` bytes of the list's scratch memory, which it holds until its reset.
+                unsafe { std::ptr::write_bytes(to, 0, end as usize) };
+                list.defer_fill(to, address as *const u8, copy as usize, crate::host::StepFrom::FillTable);
+                Some((gpu, false))
+            }
+            DirectPlan::Padded { copy, on_card: true } => {
+                once!("table constant view: its root SRV is read past what a list read in place, it is copied on the card with zeros after");
+                let shadow = self.memo.find(address, u64::from(size), Asker::Constants)?;
+                list.card_constants_padded(&shadow, address, copy, end).map(|gpu| (gpu, true))
+            }
         }
-        once!("table constant view: its root SRV is read past what a list read in place, it is copied");
-        let (gpu, to) = list.scratch(end)?;
-        // SAFETY: `end` bytes of the list's scratch memory, which it holds until its reset.
-        unsafe { std::ptr::write_bytes(to, 0, end as usize) };
-        list.defer_fill(
-            to,
-            address as *const u8,
-            u64::from(size).min(end) as usize,
-            crate::host::StepFrom::FillTable,
-        );
-        Some(gpu)
     }
 
     /// The host address a root SRV at `address` is bound at
@@ -9875,5 +9893,31 @@ mod slot_table_tests {
         assert_eq!(super::root_source(Some(RESOLVED), || Some(ZEROS)), Some(RESOLVED));
         assert_eq!(super::root_source(None, || None), None);
         assert_eq!(super::root_source(Some(RESOLVED), || unreachable!("a resolved view needs no zeros")), Some(RESOLVED));
+    }
+
+    #[test]
+    fn direct_constants_keep_card_copy_until_table_fill_and_bound_memo() {
+        let mut memo = super::DirectMemo::default();
+        let key = (0x2000, 512, 48);
+        assert_eq!(memo.get((7, 0), 3, key), None);
+        memo.put(key, Some(0xA000), Some(3));
+        assert_eq!(memo.get((7, 0), 3, key), Some(Some(0xA000)));
+        assert_eq!(memo.get((7, 0), 4, key), None);
+        memo.put(key, Some(0xA100), Some(4));
+        assert_eq!(memo.get((7, 0), 4, key), Some(Some(0xA100)));
+        memo.put(key, Some(0xA200), Some(0));
+        assert_eq!(memo.get((7, 0), 1, key), None);
+
+        // Non-snapshot entries persist across table fills until list refresh key changes.
+        memo.put(key, Some(0xB000), None);
+        assert_eq!(memo.get((7, 0), 99, key), Some(Some(0xB000)));
+        assert_eq!(memo.get((7, 1), 99, key), None);
+
+        // Memo is bounded at DIRECT_MEMO_MOST.
+        for k in 0..3 * super::DIRECT_MEMO_MOST as u64 {
+            memo.put((k * 256, 16, 16), Some(k), None);
+            assert!(memo.at.len() <= super::DIRECT_MEMO_MOST);
+            assert_eq!(memo.get((7, 1), 0, (k * 256, 16, 16)), Some(Some(k)));
+        }
     }
 }

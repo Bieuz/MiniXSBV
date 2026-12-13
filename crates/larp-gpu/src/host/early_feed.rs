@@ -4,11 +4,22 @@
 //! accumulate so the copy queue overlaps with CPU recording and prior-frame GPU
 //! execution instead of stalling the graphics queue behind a 22-25 MB burst.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::{CopyClass, CopyRef, Host, finished, host_if_initialized, started};
+
+/// Whether experimental geometry tile-heap compaction (`Host::tiles_move`,
+/// `larpcity/larp#5692`) is enabled (`LARP_TILES_MOVE=1`, default OFF).
+fn tiles_move_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::parse_opt_in_flag(std::env::var_os("LARP_TILES_MOVE").as_deref());
+        tracing::info!(on, "sparse: geometry tile-heap compaction (LARP_TILES_MOVE)");
+        on
+    })
+}
 
 // Dedicated uploads are normally retired against a started submission. Early
 // copies have none yet, so hold both endpoints through the copy fence instead.
@@ -69,9 +80,10 @@ impl Host {
             return;
         };
         // The copy queue waiting for graphics here can form a cycle. Leave
-        // writes staged until normal submission if any older reader is live.
+        // writes staged until normal submission if any older reader is live
+        // or if submit-ahead holds detached lists not yet registered in STARTED.
         let prior = started();
-        if prior > finished() {
+        if prior > finished() || crate::submitahead::busy() {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }
@@ -100,7 +112,11 @@ impl Host {
 
     /// Chunks of the pieces' buffers moved out of the emptiest chunk heaps
     /// (`crate::sparse::moves`, `larpcity/larp#5692`), for submission `number`.
+    /// Opt-in via `LARP_TILES_MOVE=1` (default OFF).
     pub(super) fn tiles_move(&self, number: u64) {
+        if !tiles_move_enabled() {
+            return;
+        }
         use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
         use windows::core::Interface;
         let Some(moves) = crate::sparse::moves() else { return };

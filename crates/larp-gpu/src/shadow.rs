@@ -4596,6 +4596,16 @@ pub(crate) fn kept_once<'a, T>(
 /// can reach. Made at the first ask that can ([`kept_once`]). Its GPU
 /// address, or `None` if this ask could not make it.
 pub(crate) fn zeros() -> Option<u64> {
+    zeros_made().map(|z| z.1)
+}
+
+/// [`zeros`]'s buffer: a copy source of up to 64 KiB of zeros
+/// (`crate::host::HostList::card_constants_padded`).
+pub(crate) fn zeros_buffer() -> Option<&'static ID3D12Resource> {
+    zeros_made().map(|z| &z.0)
+}
+
+fn zeros_made() -> Option<&'static (ID3D12Resource, u64)> {
     static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
     static FAILED: AtomicU64 = AtomicU64::new(0);
     kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
@@ -4605,7 +4615,6 @@ pub(crate) fn zeros() -> Option<u64> {
             "zeros for views at a null address",
         )
     })
-    .map(|z| z.1)
 }
 
 /// The bytes of a table the shaders index by a view heap slot

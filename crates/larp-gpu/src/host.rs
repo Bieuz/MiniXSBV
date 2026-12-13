@@ -12609,13 +12609,46 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
+        self.card_constants_in(shadow, address, len, len)
+    }
+
+    /// [`Self::card_constants`] of `len` bytes followed by zeros up to `end`: what a
+    /// root SRV of a table's constant view reads where its shader reads past the view's
+    /// raw view in a list (`larp_shader::emit::direct_plan`). None past the 64 KiB the
+    /// buffer of zeros holds ([`crate::shadow::zeros_buffer`]).
+    pub(crate) fn card_constants_padded(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<u64> {
+        let (buffer, at) = self.card_constants_in(shadow, address, len, end)?;
+        // SAFETY: a live buffer.
+        Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
+    }
+
+    /// [`Self::card_constants_at`], with zeros after the `len` bytes up to `end`.
+    fn card_constants_in(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
         const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let zeros = end.saturating_sub(len);
+        let zero_buffer = match zeros {
+            0 => None,
+            // SAFETY: a live buffer.
+            _ => Some(crate::shadow::zeros_buffer().filter(|z| unsafe { z.GetDesc().Width } >= zeros)?),
+        };
+        let room = len.max(end).next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
@@ -12646,6 +12679,10 @@ impl HostList {
                 ..Default::default()
             }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            // Past the view's bytes, zeros (as its raw view in a list reads there).
+            if let Some(z) = zero_buffer {
+                self.list.CopyBufferRegion(buffer, at + len, z, 0, zeros);
+            }
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((

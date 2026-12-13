@@ -1184,8 +1184,8 @@ void march_segment(
                             box_g = mad(mad(mg1, box_g - mg0, mg0 - box_g), m_fade, box_g);
                         }
                         }
-                        active_med ^= med_bit;
-                        if (active_med == 0u || ++m_guard >= 4096u)
+                        active_med &= ~med_bit;
+                        if (active_med == 0u || ++m_guard >= 32u)
                             break;
                     }
                 }
@@ -1594,7 +1594,7 @@ void march_segment(
         cur_last_r = next_last_r;
 
         step_idx++;
-        if (next_t >= g.depth_t || (float)step_idx >= steps)
+        if (!(next_t < g.depth_t) || !((float)step_idx < steps) || step_idx >= 1024u)
             break;
         cur_t = next_t;
     }
@@ -1930,8 +1930,8 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
             }
             }
 
-            active_mask ^= light_bit;
-            if (active_mask == 0u || ++guard >= 4096u)
+            active_mask &= ~light_bit;
+            if (active_mask == 0u || ++guard >= 32u)
                 break;
         }
     }
