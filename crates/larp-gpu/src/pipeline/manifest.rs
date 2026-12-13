@@ -76,6 +76,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AMBIENT_RED_SCRUB",
     // Barrier scoping changes command recording, not a pipeline description.
     "LARP_SCOPED_COPY_BARRIER",
+    // Queue selection changes command recording, not a pipeline description.
+    "LARP_ASYNC_COMPUTE",
     "LARP_WARM_MANIFEST",
     "LARP_INPUT_SCRIPT",
     "LARP_CORES",

@@ -82,7 +82,8 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -1451,9 +1452,174 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[global], &[]);
 }
 
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
+fn compute_sync(sync: u32) -> u32 {
+    // Valid on COMPUTE: ALL, COMPUTE_SHADING, COPY, EXECUTE_INDIRECT,
+    // EMIT_POSTBUILD_INFO, CLEAR_UAV, BUILD/COPY RTAS, SPLIT.
+    const VALID: u32 = 0x1
+        | SYNC_COMPUTE_SHADING
+        | SYNC_COPY
+        | SYNC_EXECUTE_INDIRECT
+        | 0x4000
+        | SYNC_CLEAR_UAV
+        | SYNC_BUILD_RTAS
+        | SYNC_COPY_RTAS
+        | 0x8000_0000;
+    if sync == SYNC_NONE || sync == SYNC_ALL {
+        return sync;
+    }
+    let kept = sync & VALID;
+    if kept & SYNC_ALL != 0 {
+        return SYNC_ALL;
+    }
+    if sync & !VALID != 0 {
+        kept | SYNC_COMPUTE_SHADING
+    } else {
+        kept
+    }
+}
+
+/// Sanitizes one `(sync, access)` side of a global barrier for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
+fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
+    let sync = compute_sync(sync);
+    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+        return (sync, ACCESS_NO_ACCESS);
+    }
+    // Valid on COMPUTE global barriers: COMMON(0), CONSTANT_BUFFER(0x2),
+    // UAV(0x10), SRV(0x80), INDIRECT_ARGUMENT(0x200), COPY_DEST(0x400),
+    // COPY_SOURCE(0x800), RTAS_READ(0x4000), RTAS_WRITE(0x8000).
+    const VALID: u32 = ACCESS_CONSTANT_BUFFER
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_INDIRECT_ARGUMENT
+        | ACCESS_COPY_DEST
+        | ACCESS_COPY_SOURCE
+        | ACCESS_RTAS_READ
+        | ACCESS_RTAS_WRITE;
+    if access == ACCESS_COMMON {
+        return (sync, ACCESS_COMMON);
+    }
+    let kept = access & VALID;
+    if kept == 0 {
+        // Purely graphics-stage access (e.g. RENDER_TARGET / DEPTH_STENCIL):
+        // do not accidentally turn it into ACCESS_COMMON on a compute queue.
+        (SYNC_NONE, ACCESS_NO_ACCESS)
+    } else {
+        (sync, kept)
+    }
+}
+
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_LAYOUT` value for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list. The direct queue's
+/// layouts are 18..=23 and the compute queue's 24..=29, in the same order.
+fn compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | LAYOUT_COMPUTE_COMMON..=LAYOUT_COMPUTE_COPY_DEST => layout,
+        18..=23 => layout + 6,
+        // Graphics-only layouts (RENDER_TARGET, DEPTH_STENCIL_*, RESOLVE_*,
+        // SHADING_RATE_SOURCE, DISPLAYED): the common one.
+        _ => LAYOUT_COMMON,
+    }
+}
+
+/// Sanitizes one `(sync, access, layout)` side of a texture barrier for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list so every side satisfies
+/// the enhanced-barrier validation rules.
+fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) {
+    let layout = compute_layout(layout);
+    if layout == LAYOUT_UNDEFINED {
+        return (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    }
+    let sync = compute_sync(sync);
+    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+        return (sync, ACCESS_NO_ACCESS, layout);
+    }
+    // The accesses each layout allows on a compute queue.
+    let layout_mask = match layout {
+        LAYOUT_COMMON | LAYOUT_COMPUTE_COMMON => {
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE
+        }
+        LAYOUT_GENERIC_READ | LAYOUT_COMPUTE_GENERIC_READ => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS => ACCESS_UNORDERED_ACCESS,
+        LAYOUT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE => ACCESS_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE | LAYOUT_COMPUTE_COPY_SOURCE => ACCESS_COPY_SOURCE,
+        LAYOUT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => ACCESS_COPY_DEST,
+        _ => 0,
+    };
+    let is_common_layout = matches!(layout, LAYOUT_COMMON | LAYOUT_COMPUTE_COMMON);
+    if access == ACCESS_COMMON {
+        return if is_common_layout {
+            (sync, ACCESS_COMMON, layout)
+        } else {
+            (sync, layout_mask, layout)
+        };
+    }
+    let kept = access & layout_mask;
+    if kept != 0 {
+        (sync, kept, layout)
+    } else if is_common_layout {
+        (sync, ACCESS_COMMON, layout)
+    } else {
+        // Never emit ACCESS_COMMON (0) with a non-COMMON layout on COMPUTE.
+        (SYNC_NONE, ACCESS_NO_ACCESS, layout)
+    }
+}
+
+fn sanitize_compute_global(b: &Global) -> Global {
+    let (sb, ab) = compute_global_side(b.sync[0], b.access[0]);
+    let (sa, aa) = compute_global_side(b.sync[1], b.access[1]);
+    Global { sync: [sb, sa], access: [ab, aa] }
+}
+
+fn sanitize_compute_texture(b: &Texture) -> Texture {
+    let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0]);
+    let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1]);
+    Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    // A compute list takes only the states a compute queue takes: a
+    // title barrier recorded on one (its compute lists, their preludes,
+    // the layer's waits on them) is sanitized first.
+    if crate::queues::async_compute()
+        && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE
+    {
+        let globals: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
+        let textures: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
+        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+        let mut count = 0;
+        if !globals.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: globals.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !textures.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: textures.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        // SAFETY: an open compute list; the sanitized barriers outlive the
+        // call, and the textures they borrow are held by the caller.
+        unsafe { list7.Barrier(&groups[..count]) };
+        return;
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -2166,6 +2332,72 @@ mod tests {
                 ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
                 ([3, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ],
+        );
+    }
+
+    #[test]
+    fn compute_sanitizers_keep_only_compute_states() {
+        // Sync: the compute stages, and the graphics ones folded into
+        // COMPUTE_SHADING (their ordering is the compute shaders').
+        assert_eq!(compute_sync(SYNC_ALL), SYNC_ALL);
+        assert_eq!(compute_sync(SYNC_NONE), SYNC_NONE);
+        assert_eq!(compute_sync(SYNC_COMPUTE_SHADING | SYNC_COPY), SYNC_COMPUTE_SHADING | SYNC_COPY);
+        assert_eq!(compute_sync(0x10), SYNC_COMPUTE_SHADING);
+        assert_eq!(compute_sync(SYNC_COMPUTE_SHADING | 0x10), SYNC_COMPUTE_SHADING);
+        assert_eq!(compute_sync(0x40), SYNC_COMPUTE_SHADING);
+
+        // Global sides: graphics-only access orders nothing on a compute
+        // queue, and never becomes ACCESS_COMMON on one.
+        assert_eq!(compute_global_side(SYNC_ALL, ACCESS_COMMON), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(compute_global_side(0x40, ACCESS_CONSTANT_BUFFER), (SYNC_COMPUTE_SHADING, ACCESS_CONSTANT_BUFFER));
+        assert_eq!(compute_global_side(0x40, 0x8), (SYNC_NONE, ACCESS_NO_ACCESS));
+        assert_eq!(compute_global_side(0x40, ACCESS_NO_ACCESS), (SYNC_COMPUTE_SHADING, ACCESS_NO_ACCESS));
+        assert_eq!(
+            compute_global_side(SYNC_ALL, ACCESS_SHADER_RESOURCE | ACCESS_VERTEX_BUFFER),
+            (SYNC_ALL, ACCESS_SHADER_RESOURCE)
+        );
+
+        // Layouts: the direct queue's map to the compute queue's, the
+        // graphics ones to the common one.
+        assert_eq!(compute_layout(18), LAYOUT_COMPUTE_COMMON);
+        assert_eq!(compute_layout(20), LAYOUT_COMPUTE_UNORDERED_ACCESS);
+        assert_eq!(compute_layout(23), LAYOUT_COMPUTE_COPY_DEST);
+        assert_eq!(compute_layout(LAYOUT_COMMON), LAYOUT_COMMON);
+        assert_eq!(compute_layout(LAYOUT_SHADER_RESOURCE), LAYOUT_SHADER_RESOURCE);
+        assert_eq!(compute_layout(LAYOUT_COMPUTE_SHADER_RESOURCE), LAYOUT_COMPUTE_SHADER_RESOURCE);
+        assert_eq!(compute_layout(LAYOUT_RENDER_TARGET), LAYOUT_COMMON);
+        assert_eq!(compute_layout(LAYOUT_DEPTH_STENCIL_READ), LAYOUT_COMMON);
+        assert_eq!(compute_layout(LAYOUT_UNDEFINED), LAYOUT_UNDEFINED);
+
+        // Texture sides: only the accesses the layout allows on a compute
+        // queue, and never ACCESS_COMMON with a non-common layout.
+        assert_eq!(
+            compute_texture_side(SYNC_ALL, ACCESS_COMMON, LAYOUT_COMMON),
+            (SYNC_ALL, ACCESS_COMMON, LAYOUT_COMMON)
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_ALL, ACCESS_COPY_DEST, LAYOUT_COPY_DEST),
+            (SYNC_ALL, ACCESS_COPY_DEST, LAYOUT_COPY_DEST)
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_ALL, ACCESS_COMMON, LAYOUT_UNORDERED_ACCESS),
+            (SYNC_ALL, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_ALL, ACCESS_COPY_SOURCE, LAYOUT_SHADER_RESOURCE),
+            (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_SHADER_RESOURCE)
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_ALL, ACCESS_SHADER_RESOURCE, LAYOUT_COMPUTE_GENERIC_READ),
+            (SYNC_ALL, ACCESS_SHADER_RESOURCE, LAYOUT_COMPUTE_GENERIC_READ)
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_ALL, ACCESS_SHADER_RESOURCE, LAYOUT_RENDER_TARGET),
+            (SYNC_ALL, ACCESS_SHADER_RESOURCE, LAYOUT_COMMON)
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_ALL, ACCESS_COMMON, LAYOUT_UNDEFINED),
+            (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED)
         );
     }
 

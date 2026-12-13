@@ -76,7 +76,7 @@ Item interno que virou módulo no Vodka: **GPU detile** (`mips.rs:56` já diz qu
 
 | # | Item | Arquivo no Vodka | Por que é grande |
 |---|---|---|---|
-| B14 | **Async compute real** | `queues.rs`, `allocators.rs`, preludes de lista | MiniXS: `queues.rs:82` fixa `COMPUTE_TYPE = DIRECT`; `allocators.rs` só tem DIRECT/COPY. Precisa de listas e preludes compute-typed, sem transições de estágio gráfico, allocator COMPUTE e revisão de todos os sends/copy-backs. Claim Vodka: +14.2% city 1% lows. **Maior potencial e maior risco**; na AMD o ganho pode ser menor porque já existe uma segunda fila DIRECT fazendo overlap |
+| B14 | **Async compute real** | `queues.rs`, `allocators.rs`, preludes de lista | MiniXS: `queues.rs:82` fixava `COMPUTE_TYPE = DIRECT`; `allocators.rs` só tinha DIRECT/COPY. Precisa de listas e preludes compute-typed, sem transições de estágio gráfico, allocator COMPUTE e revisão de todos os sends/copy-backs. Claim Vodka: +14.2% city 1% lows. **Maior potencial e maior risco**; na AMD o ganho pode ser menor porque já existe uma segunda fila DIRECT fazendo overlap. **Spike feito neste branch**: opt-in `LARP_ASYNC_COMPUTE=1` (default OFF), com A/B de paridade em AMD Windows (RDNA4) |
 | B15 | **Listas diferidas/thin** | `list/thin.rs` (2613 linhas) | Grava argumentos num stream e traduz em worker threads. Claim Vodka: +6.8% city FPS. Port grande, mexe no coração da gravação |
 | B16 | **Sendprep fatiado** | `host/sendprep.rs` (756 linhas) | Divide submits pesados em até 3 grupos em fronteiras de dependência. Claim: até 1.29 ms/frame e +4–7 FPS de 1% low. Grande, mas menos invasivo que thin lists |
 
@@ -97,4 +97,5 @@ Mesmo método já usado: dois builds no launcher, mesma missão, bins de draws c
 
 - MiniXS é **GPL-3.0-or-later**; Vodka também. Portar código com atribuição no `NOTICE` é compatível.
 - O port do **#6560** está commitado neste branch, default OFF, com A/B de paridade em AMD Windows (RDNA4).
+- O spike do **B14 async compute** está commitado neste branch como opt-in (`LARP_ASYNC_COMPUTE=1`, default OFF; `LARP_ONE_QUEUE=1` desliga), com fila COMPUTE real, listas/allocators/preludes compute-typed e barreiras sanitizadas (máscaras D3D12 corretas, ao contrário das do Vodka). A/B no mesmo exe (OFF vs ON, missão parada, bins de draws casados): **paridade** — mediana −0.60 ms IC [−3.50, +2.10], p99 +0.40 ms IC [−3.10, +3.80], prep −0.20 ms IC [−0.85, +0.40], sinais misturados nos bins; o default continua OFF.
 - Nenhum código do Vodka foi copiado até agora; as propostas acima são pontos de partida para port com atribuição.

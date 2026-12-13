@@ -81,6 +81,16 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// Opt-in (`LARP_ASYNC_COMPUTE=1`): the title's compute queues' submissions
+/// run on a true compute host queue, with compute-typed host lists, command
+/// allocators and preludes and compute-safe barrier states. Default: OFF
+/// (`LARP_ONE_QUEUE=1` also disables it).
+#[inline]
+pub(crate) fn opt_async_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_ASYNC_COMPUTE", "true async compute queue")
+}
+
 /// Default ON (`LARP_OPT_VIEW_MIRROR=0|off|false` to disable): descriptor
 /// `null_kind` skip, WC `strides_held` shadowing, and `is_buffer` bitset.
 #[inline]
