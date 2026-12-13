@@ -123,6 +123,7 @@ impl Host {
         self.geometry_tiles_sent();
         super::keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
-        super::retire(moves.old);
+        // Keep the moved buffers and old tile backing heaps alive until `number` finishes.
+        super::retire(moves);
     }
 }

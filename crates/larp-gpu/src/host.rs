@@ -11140,7 +11140,11 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         // Chunks of the pieces' buffers moved into fuller heaps (`larpcity/larp#5692`).
-        self.tiles_move(this_submission);
+        // Only run on GRAPHICS submissions so `keep_small` / `retire(moves.old)` always
+        // wait for the graphics-queue signal of `this_submission`.
+        if queue == crate::queues::GRAPHICS {
+            self.tiles_move(this_submission);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {

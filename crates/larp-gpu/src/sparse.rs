@@ -666,7 +666,8 @@ fn scratch() -> Option<ID3D12Resource> {
 
 pub(crate) struct Moves {
     moves: Vec<Op>,
-    pub(crate) old: Vec<crate::heaps::Tiles>,
+    #[allow(dead_code)]
+    old: Vec<crate::heaps::Tiles>,
     scratch: ID3D12Resource,
 }
 

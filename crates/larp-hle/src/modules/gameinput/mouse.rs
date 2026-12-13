@@ -2426,6 +2426,8 @@ struct MockOsState {
     register_result: bool,
     register_hook: Option<RegisterHook>,
     raw_mouse_delta: Option<(i32, i32)>,
+    raw_mouse_released: u32,
+    os_mouse_held: Option<u32>,
     foreground_hwnd: Option<usize>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
@@ -2707,10 +2709,120 @@ fn os_post_cursor_sync(hwnd: usize) {
 }
 
 #[cfg(windows)]
-fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RawMouseEvent {
+    delta: Option<(i32, i32)>,
+    /// Logical `MB_*` bits released in this raw mouse packet (`RI_MOUSE_*_BUTTON_UP`).
+    released: u32,
+}
+
+/// Maps Win32 `RAWMOUSE.usButtonFlags` release bits (`RI_MOUSE_*_BUTTON_UP`) into
+/// logical `MB_*` bits, accounting for `SM_SWAPBUTTON` (left-handed Windows mouse).
+fn raw_button_up_mask(us_button_flags: u16, swapped: bool) -> u32 {
+    const RI_LEFT_UP: u16 = 0x0002;
+    const RI_RIGHT_UP: u16 = 0x0008;
+    const RI_MIDDLE_UP: u16 = 0x0020;
+    const RI_X1_UP: u16 = 0x0080;
+    const RI_X2_UP: u16 = 0x0200;
+
+    let mut mask = 0u32;
+    if us_button_flags & RI_LEFT_UP != 0 {
+        mask |= if swapped { MB_RIGHT } else { MB_LEFT };
+    }
+    if us_button_flags & RI_RIGHT_UP != 0 {
+        mask |= if swapped { MB_LEFT } else { MB_RIGHT };
+    }
+    if us_button_flags & RI_MIDDLE_UP != 0 {
+        mask |= MB_MIDDLE;
+    }
+    if us_button_flags & RI_X1_UP != 0 {
+        mask |= MB_X1;
+    }
+    if us_button_flags & RI_X2_UP != 0 {
+        mask |= MB_X2;
+    }
+    mask
+}
+
+/// Reconciles latched `MOUSE_BUTTONS` bits against the authoritative live OS button
+/// state (`os_held`). Only clears stale latched bits whose physical button is already
+/// released — never synthesizes presses from background clicks.
+/// Returns `(cleaned_mb, stale_bits_to_clear)`.
+#[inline]
+fn reconcile_mouse_buttons_with(latched: u32, os_held: u32) -> (u32, u32) {
+    let cleaned = latched & os_held;
+    let cleared = latched & !os_held;
+    (cleaned, cleared)
+}
+
+#[cfg(windows)]
+#[inline]
+fn os_mouse_buttons_swapped() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    // SAFETY: plain read-only Win32 system metric query.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// Queries live OS physical state (`GetAsyncKeyState`) for ONLY the buttons currently
+/// set in `latched`, mapped back into logical `MB_*` bits (respecting `SM_SWAPBUTTON`).
+#[cfg(windows)]
+fn os_mouse_buttons_held(latched: u32) -> u32 {
+    if latched == 0 {
+        return 0;
+    }
     #[cfg(test)]
-    if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
-        return delta;
+    if let Some(mock_held) = with_mock_os(|mock| mock.os_mouse_held) {
+        // When `MockOsState` is installed without an explicit `os_mouse_held` override,
+        // trust `latched` so existing unit tests without simulated OS key state stay deterministic.
+        return mock_held.unwrap_or(latched);
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let swapped = os_mouse_buttons_swapped();
+    let (left_vk, right_vk) = if swapped { (0x02, 0x01) } else { (0x01, 0x02) };
+    let mut held = 0u32;
+    for (bit, vk) in [
+        (MB_LEFT, left_vk),
+        (MB_RIGHT, right_vk),
+        (MB_MIDDLE, 0x04),
+        (MB_X1, 0x05),
+        (MB_X2, 0x06),
+    ] {
+        // SAFETY: plain read-only Win32 key-state query.
+        if latched & bit != 0 && unsafe { GetAsyncKeyState(vk) } < 0 {
+            held |= bit;
+        }
+    }
+    held
+}
+
+/// Reads `MOUSE_BUTTONS` and clears any latched bit whose physical mouse button is
+/// already released according to the OS (`#671`: prevents stuck LMB/RMB triggers when
+/// a Win32 `WM_*BUTTONUP` message is missed or misrouted).
+fn read_reconciled_mouse_buttons() -> u32 {
+    let latched = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    if latched == 0 {
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        let os_held = os_mouse_buttons_held(latched);
+        let (cleaned, cleared) = reconcile_mouse_buttons_with(latched, os_held);
+        if cleared != 0 {
+            MOUSE_BUTTONS.fetch_and(!cleared, Ordering::Relaxed);
+        }
+        cleaned
+    }
+    #[cfg(not(windows))]
+    {
+        latched
+    }
+}
+
+#[cfg(windows)]
+fn os_raw_mouse_event(lparam: isize) -> Option<RawMouseEvent> {
+    #[cfg(test)]
+    if let Some((delta, released)) = with_mock_os(|mock| (mock.raw_mouse_delta, mock.raw_mouse_released)) {
+        return (delta.is_some() || released != 0).then_some(RawMouseEvent { delta, released });
     }
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
@@ -2734,10 +2846,18 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
         return None;
     }
     let m = unsafe { raw.data.mouse };
-    if (m.usFlags & 1) != 0 {
-        return None;
-    }
-    Some((m.lLastX, m.lLastY))
+    let button_flags = unsafe { m.Anonymous.Anonymous.usButtonFlags };
+    let released = if button_flags != 0 {
+        raw_button_up_mask(button_flags, os_mouse_buttons_swapped())
+    } else {
+        0
+    };
+    let delta = if (m.usFlags & 1) == 0 {
+        Some((m.lLastX, m.lLastY))
+    } else {
+        None
+    };
+    Some(RawMouseEvent { delta, released })
 }
 
 #[cfg(windows)]
@@ -2790,13 +2910,29 @@ unsafe extern "system" fn raw_mouse_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
-    if msg == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
-        if MAP_OPEN_HINT.load(Ordering::Relaxed) || crate::settings::is_open() {
-            // Wake the game window thread so `handle_window_message` releases
-            // cursor capture immediately when World Map or F10 opens.
-            os_post_cursor_sync(capture_hwnd());
-        } else if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-            feed_raw_mouse_delta(dx, dy);
+    if msg == WM_INPUT {
+        let captured = CAPTURED.load(Ordering::Relaxed);
+        let has_latched = MOUSE_BUTTONS.load(Ordering::Relaxed) != 0;
+        if captured || has_latched {
+            if captured && (MAP_OPEN_HINT.load(Ordering::Relaxed) || crate::settings::is_open()) {
+                // Wake the game window thread so `handle_window_message` releases
+                // cursor capture immediately when World Map or F10 opens.
+                os_post_cursor_sync(capture_hwnd());
+            }
+            if let Some(ev) = os_raw_mouse_event(lparam) {
+                // Always honour raw HID button-up transitions unconditionally so a dropped
+                // or misrouted Win32 `WM_*BUTTONUP` can never leave LMB/RMB stuck held.
+                if ev.released != 0 {
+                    MOUSE_BUTTONS.fetch_and(!ev.released, Ordering::Relaxed);
+                }
+                if captured
+                    && !MAP_OPEN_HINT.load(Ordering::Relaxed)
+                    && !crate::settings::is_open()
+                    && let Some((dx, dy)) = ev.delta
+                {
+                    feed_raw_mouse_delta(dx, dy);
+                }
+            }
         }
     }
     // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
@@ -3379,9 +3515,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONUP => {
-            if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
-            }
+            MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
             false
         }
         wm::WM_RBUTTONDOWN => {
@@ -3391,9 +3525,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONUP => {
-            if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
-            }
+            MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
             false
         }
         wm::WM_MBUTTONDOWN => {
@@ -3407,9 +3539,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_MBUTTONUP => {
-            if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
-            }
+            MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
             false
         }
         wm::WM_XBUTTONDOWN => {
@@ -3434,12 +3564,10 @@ pub fn handle_window_message(
         }
         wm::WM_XBUTTONUP => {
             let hi = (wparam >> 16) as u16;
-            if !is_captured() || owns_capture(target) {
-                if hi == 1 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
-                } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
-                }
+            if hi == 1 {
+                MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
+            } else if hi == 2 {
+                MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
             }
             false
         }
@@ -3507,11 +3635,21 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if RAW_THREAD_ACTIVE.load(Ordering::Acquire) || !owns_capture(target) {
+            if RAW_THREAD_ACTIVE.load(Ordering::Acquire) {
                 return false;
             }
-            if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                feed_raw_mouse_delta(dx, dy);
+            let captured = owns_capture(target);
+            let has_latched = MOUSE_BUTTONS.load(Ordering::Relaxed) != 0;
+            if !captured && !has_latched {
+                return false;
+            }
+            if let Some(ev) = os_raw_mouse_event(lparam) {
+                if ev.released != 0 {
+                    MOUSE_BUTTONS.fetch_and(!ev.released, Ordering::Relaxed);
+                }
+                if captured && let Some((dx, dy)) = ev.delta {
+                    feed_raw_mouse_delta(dx, dy);
+                }
             }
             false
         }
@@ -3924,7 +4062,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+        read_reconciled_mouse_buttons()
     } else {
         0
     };
@@ -5002,6 +5140,8 @@ mod tests {
                 register_result: true,
                 register_hook: None,
                 raw_mouse_delta: None,
+                raw_mouse_released: 0,
+                os_mouse_held: None,
                 foreground_hwnd: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
@@ -6063,5 +6203,61 @@ mod tests {
         assert_eq!(wheel_buttons(&mut zoom, 0, false, 3_010_000), 0);
         assert_eq!(wheel_buttons(&mut zoom, 0, true, 3_020_000), 0);
         assert_eq!(wheel_buttons(&mut zoom, -120, true, 4_000_000), DOWN);
+    }
+
+    #[test]
+    fn raw_button_up_mask_handles_all_buttons_and_swapped_hands() {
+        assert_eq!(raw_button_up_mask(0x0002, false), MB_LEFT);
+        assert_eq!(raw_button_up_mask(0x0008, false), MB_RIGHT);
+        assert_eq!(raw_button_up_mask(0x0002, true), MB_RIGHT);
+        assert_eq!(raw_button_up_mask(0x0008, true), MB_LEFT);
+        assert_eq!(raw_button_up_mask(0x0020 | 0x0080 | 0x0200, false), MB_MIDDLE | MB_X1 | MB_X2);
+        // Button-down bits must never be treated as releases.
+        assert_eq!(raw_button_up_mask(0x0001 | 0x0004 | 0x0010 | 0x0040 | 0x0100, false), 0);
+    }
+
+    #[test]
+    fn reconcile_mouse_buttons_clears_only_released_bits_without_fabricating_presses() {
+        // Stuck MB_LEFT cleared when OS reports only MB_RIGHT held; MB_RIGHT stays held.
+        assert_eq!(reconcile_mouse_buttons_with(MB_LEFT | MB_RIGHT, MB_RIGHT), (MB_RIGHT, MB_LEFT));
+        // Background OS hold when MOUSE_BUTTONS is 0 must never fabricate a latched press.
+        assert_eq!(reconcile_mouse_buttons_with(0, MB_LEFT | MB_RIGHT), (0, 0));
+        // Fully released OS clears all latched bits.
+        assert_eq!(reconcile_mouse_buttons_with(MB_LEFT | MB_RIGHT, 0), (0, MB_LEFT | MB_RIGHT));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stuck_mouse_buttons_clear_on_poll_reconcile_and_raw_input_up() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
+        // Simulate missed WM_LBUTTONUP / WM_RBUTTONUP leaving both triggers latched (#671).
+        MOUSE_BUTTONS.store(MB_LEFT | MB_RIGHT, Ordering::Relaxed);
+        // 1) Raw input release packet clears MB_LEFT immediately even if WM_LBUTTONUP was lost.
+        with_mock_os(|m| {
+            m.raw_mouse_delta = None;
+            m.raw_mouse_released = MB_LEFT;
+        });
+        let hwnd = 0x1234usize as windows_sys::Win32::Foundation::HWND;
+        assert!(!handle_window_message(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT, 0, 0));
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), MB_RIGHT);
+
+        // 2) Poll-time OS reconciliation clears remaining stuck MB_RIGHT when OS says released.
+        with_mock_os(|m| {
+            m.raw_mouse_released = 0;
+            m.os_mouse_held = Some(0);
+        });
+        assert_eq!(read_reconciled_mouse_buttons(), 0);
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 0);
+
+        // 3) Unconditional WM_RBUTTONUP from any window clears latched MB_RIGHT.
+        MOUSE_BUTTONS.store(MB_RIGHT, Ordering::Relaxed);
+        let other = 0x5678usize as windows_sys::Win32::Foundation::HWND;
+        assert!(!handle_window_message(other, windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP, 0, 0));
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 0);
     }
 }
