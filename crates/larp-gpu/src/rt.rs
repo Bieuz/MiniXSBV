@@ -226,6 +226,13 @@ static READY: OnceLock<Option<Ready>> = OnceLock::new();
 /// Queries the host device's DirectX Raytracing tier (`D3D12_OPTIONS5.RaytracingTier`),
 /// returning `0` on failure without panicking.
 fn query_dxr_tier(device: &ID3D12Device) -> i32 {
+    query_dxr_tier_known(device).unwrap_or(0)
+}
+
+/// As [`query_dxr_tier`], but keeps a failed query as `None`: an unknown tier
+/// must not select a narrow barrier scope, because ray-tracing setup may retry
+/// the query and install build stages after a wait was recorded.
+fn query_dxr_tier_known(device: &ID3D12Device) -> Option<i32> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
@@ -235,7 +242,7 @@ fn query_dxr_tier(device: &ID3D12Device) -> i32 {
             size_of_val(&options) as u32,
         )
     };
-    if asked.is_ok() { options.RaytracingTier.0 } else { 0 }
+    asked.ok().map(|()| options.RaytracingTier.0)
 }
 
 fn supports_dxr_1_1(tier: i32) -> bool {
@@ -266,6 +273,24 @@ fn ready() -> Option<&'static Ready> {
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
+}
+
+/// The device's ray-tracing tier, read once at the first copy wait that could
+/// narrow (`None`: the query failed, or there is no host yet).
+static COPY_SCOPE_TIER: OnceLock<Option<i32>> = OnceLock::new();
+
+/// Whether a buffer copy can feed a host build, for the scoped copy waits
+/// (`LARP_SCOPED_COPY_BARRIER`). A rehydrate may be the first builder call on
+/// the same open list, and the builder hooks can land after this wait is
+/// recorded, so the RT build/copy scopes stay whenever the cached device tier
+/// supports them -- never gated on [`crate::bvh::hooked`]. Below tier 1.1 no
+/// host structure is ever made, so the narrow scope is safe there. An unknown
+/// tier (or an uninitialized host) keeps the full wait: setup may retry the
+/// query. Never sets up ray tracing.
+pub(crate) fn copy_scope() -> Option<bool> {
+    let host = crate::host::host_if_initialized()?;
+    let tier = *COPY_SCOPE_TIER.get_or_init(|| query_dxr_tier_known(&host.device));
+    tier.map(supports_dxr_1_1)
 }
 
 /// Eagerly initializes [`EmptyFallback`] once right after host device creation when

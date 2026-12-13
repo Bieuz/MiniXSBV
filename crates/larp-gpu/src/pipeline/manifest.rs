@@ -74,6 +74,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRESERVE_SR_LAYOUT",
     "LARP_TILES_MOVE",
     "LARP_AMBIENT_RED_SCRUB",
+    // Barrier scoping changes command recording, not a pipeline description.
+    "LARP_SCOPED_COPY_BARRIER",
     "LARP_WARM_MANIFEST",
     "LARP_INPUT_SCRIPT",
     "LARP_CORES",
@@ -822,6 +824,8 @@ mod tests {
             ("LARP_CORES", "ccd0"),
             ("LARP_CORES_BG", "0"),
             ("LARP_MOUSE_RAW_THREAD", "0"),
+            ("LARP_SCOPED_COPY_BARRIER", "0"),
+            ("LARP_SCOPED_COPY_BARRIER", "1"),
         ] {
             let mut recording = base.clone();
             recording
