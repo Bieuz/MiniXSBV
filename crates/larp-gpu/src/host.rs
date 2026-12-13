@@ -8031,6 +8031,27 @@ impl Host {
         out
     }
 
+    /// Taken buffers' and buffer objects' bytes (`crate::shadow::owned_sends`)
+    /// and the fed heap's copies (`crate::heapfeed`): to the copy queue
+    /// ahead of the submission's lists. One call with the pieces' copies
+    /// where copy batching is on ([`Host::small_and_heap_send`]), else
+    /// [`Host::small_send`] and `crate::heapfeed::send`.
+    fn uploads_send(&self, number: u64) {
+        if crate::perf_flags::opt_copy_batch() {
+            self.small_and_heap_send(number);
+        } else {
+            if crate::shadow::owned_sends_waiting() {
+                self.small_send(number);
+            }
+            // The fed heap's copies (`crate::heapfeed`), whichever threads
+            // queued them: to the copy queue, and this submission's lists behind
+            // them where they are sent ([`Host::behind_copies`]).
+            if crate::heapfeed::queued() {
+                crate::heapfeed::send(self, number);
+            }
+        }
+    }
+
     /// Ahead of submission `number`'s lists, and of the card's other copies
     /// ([`Host::card_before`]): the bytes of taken buffers of the
     /// write-combined heap and of buffer objects waiting to go up to their
@@ -11154,6 +11175,14 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
+        // Taken buffers', buffer objects' and the fed heap's bytes and the
+        // pieces' when copy batching is ON: ahead of the texture events'
+        // work too, so that the copy queue runs them while this thread
+        // prepares and records the textures' copies (larpcity/larp#2253).
+        if crate::perf_flags::uploads_ahead() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            self.uploads_send(this_submission);
+        }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
@@ -11186,20 +11215,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
-        } else {
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
-            }
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
-            if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
-            }
+        // (`crate::shadow::owned_sends`): up ahead of everything (before the
+        // texture events' work instead with `LARP_UPLOADS_AHEAD`).
+        if !crate::perf_flags::uploads_ahead() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            self.uploads_send(this_submission);
         }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals

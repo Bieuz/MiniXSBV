@@ -91,6 +91,16 @@ pub(crate) fn opt_async_compute() -> bool {
     env_bool(&ON, "LARP_ASYNC_COMPUTE", "true async compute queue")
 }
 
+/// Opt-in (`LARP_UPLOADS_AHEAD=1`): taken buffers', buffer objects' and the
+/// fed heap's copies go to the copy queue ahead of the texture events' work,
+/// so it runs them while this thread prepares and records the textures'
+/// copies (larpcity/larp#2253). Default: OFF.
+#[inline]
+pub(crate) fn uploads_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOADS_AHEAD", "buffer uploads ahead of texture sends")
+}
+
 /// Default ON (`LARP_OPT_VIEW_MIRROR=0|off|false` to disable): descriptor
 /// `null_kind` skip, WC `strides_held` shadowing, and `is_buffer` bitset.
 #[inline]

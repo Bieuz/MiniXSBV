@@ -33,7 +33,7 @@ Itens que já estavam separados (PRs upstream abertos + TODOs internos), com sta
 | # | Item | Onde | Esforço | Status/observação |
 |---|---|---|---|---|
 | A1 | **Fat LTO + `codegen-units=1`** (e opcional PGO) | `Cargo.toml:93-97`, `.github/workflows/release.yml:66` | S | Hoje é `lto="thin"`, sem CGU=1, sem `target-cpu`. É a proposta mais barata |
-| A2 | **#2253** — subir uploads da copy queue antes de `texture_send` | `host.rs:11090` vs `11122-11137` | S | Hoje: texturas → small/heap → `signal_copies`. Upstream mediu espera “atrás da copy queue” 2.93→0.64 ms na 4080; na AMD precisa A/B |
+| A2 | **#2253** — subir uploads da copy queue antes de `texture_send` | `host.rs:11090` vs `11122-11137` | S | Hoje: texturas → small/heap → `signal_copies`. Upstream mediu espera “atrás da copy queue” 2.93→0.64 ms na 4080; na AMD precisa A/B. **Spike feito neste branch**: opt-in `LARP_UPLOADS_AHEAD=1` (default OFF), A/B de paridade em AMD Windows (RDNA4) |
 | A3 | **#6555** — leitura AVX2 no `mips::tight` | `mips.rs:2889` | S | Hoje é cópia escalar por linha; precisa MFENCE e tratamento de cauda/alinhamento |
 | A4 | **#2694** — pré-criar texturas de mip-drop/upgrade fora da submit thread | upload de mips | M | Opt-in; histórico +1.5 FPS na 3080. Não existe `LARP_PRECREATE_MIPS` |
 | A5 | **#5400** — cópias mirrored ≤1 MiB em heaps SHARED do ownedslab | `shadow.rs:5208`, `ownedslab.rs:245` | M | Hoje `mirrored()` usa `shared_buffer(Pool::Copies)` + `card_for(size)` committed individual; o ownedslab só tem pool DEFAULT. Relevante em WDDM/AMD |
@@ -54,7 +54,7 @@ Item interno que virou módulo no Vodka: **GPU detile** (`mips.rs:56` já diz qu
 | # | Item | Arquivo no Vodka | O que portar | Risco/impacto |
 |---|---|---|---|---|
 | B1 | **Build profile** | `Cargo.toml` (`lto="fat"`), script de release (`RUSTFLAGS=-C target-cpu=x86-64-v3`), PGO | Fat LTO + `codegen-units=1`; PGO depois | Risco baixo; build fica bem mais lento. Claim Vodka: +4.10 FPS mediana e −0.50 ms prep **sobre thin LTO** (inclui PGO). `x86-64-v3` exige AVX2 — para o seu PC pode, mas para distribuição ampla eu deixaria fora do build oficial ou atrás de build separado |
-| B2 | **#2253 ordering** | `host/sendprep.rs` equivalente + `host.rs` | Mover `small_and_heap_send`/`small_send`/`heapfeed::send` para antes de `texture_send` | Baixo; ganho de latência de upload, não de FPS puro. A/B obrigatório na AMD |
+| B2 | **#2253 ordering** | `host/sendprep.rs` equivalente + `host.rs` | Mover `small_and_heap_send`/`small_send`/`heapfeed::send` para antes de `texture_send` | Baixo; ganho de latência de upload, não de FPS puro. A/B obrigatório na AMD. **Spike feito neste branch**: opt-in `LARP_UPLOADS_AHEAD=1` (default OFF), com A/B de paridade em AMD Windows (RDNA4) |
 | B3 | **AVX2 `tight`** | `#6555` upstream (Vodka tem cópia equivalente) | `mips.rs:2889` | Baixo; ganho de CPU prep em streaming/carregamento |
 | B4 | **RT `PREFER_FAST_TRACE` só no TLAS** | `rt.rs` linhas ~3005-3036 | Adicionar `PREFER_FAST_TRACE` ao top-level, não ao BLAS | Baixo/médio; só importa com HW RT ligado. MiniXS hoje nem seta essa flag |
 | B5 | **Barrier merge (extensão)** | `barriers.rs:870-1010` | `expand_sync` + `merge_access` + union com mesmo sync; split barriers ficam de fora | Baixo; MiniXS já tem dedup/subsumption, então o ganho extra deve ser pequeno. Bom para A/B, não para headline |
@@ -83,7 +83,7 @@ Item interno que virou módulo no Vodka: **GPU detile** (`mips.rs:56` já diz qu
 ## Sequência recomendada
 
 1. **B1 — build profile.** É o único que não mexe em lógica de runtime e dá para medir com dois exes no mesmo launcher. Faça `lto="fat"` + `codegen-units=1` primeiro; `target-cpu=x86-64-v3` e PGO em A/B separado.
-2. **B2 + B3** (reorder #2253 e AVX2 `tight`) — pequenos, viram flags de A/B.
+2. **B2 + B3** (reorder #2253 e AVX2 `tight`) — pequenos, viram flags de A/B. B2 já tem spike (paridade, default OFF).
 3. **B4** se você joga com HW RT ligado; senão, pular.
 4. **B8/B9/B10** — custo de CPU prep/streaming; são os que mais conversam com o seu log (prep ~6 ms).
 5. **B14 async compute** em branch própria, com kill switch, só depois dos ganhos baratos. É o único item com chance de mexer em 1% lows de verdade, mas também o que mais pode quebrar.
@@ -98,4 +98,5 @@ Mesmo método já usado: dois builds no launcher, mesma missão, bins de draws c
 - MiniXS é **GPL-3.0-or-later**; Vodka também. Portar código com atribuição no `NOTICE` é compatível.
 - O port do **#6560** está commitado neste branch, default OFF, com A/B de paridade em AMD Windows (RDNA4).
 - O spike do **B14 async compute** está commitado neste branch como opt-in (`LARP_ASYNC_COMPUTE=1`, default OFF; `LARP_ONE_QUEUE=1` desliga), com fila COMPUTE real, listas/allocators/preludes compute-typed e barreiras sanitizadas (máscaras D3D12 corretas, ao contrário das do Vodka). A/B no mesmo exe (OFF vs ON, missão parada, bins de draws casados): **paridade** — mediana −0.60 ms IC [−3.50, +2.10], p99 +0.40 ms IC [−3.10, +3.80], prep −0.20 ms IC [−0.85, +0.40], sinais misturados nos bins; o default continua OFF.
+- O spike do **B2 uploads ahead** (#2253) está neste branch como opt-in (`LARP_UPLOADS_AHEAD=1`, default OFF): os uploads de taken buffers, buffer objects e do fed heap (e as `pieces` com `LARP_OPT_COPY_BATCH=1`) vão à copy queue antes de `texture_send`, para a fila de cópia rodá-los enquanto a thread de submissão prepara as texturas; a fila da submissão continua esperando todas as cópias via `behind_copies`. A/B (baseline `191623` OFF na mesma missão vs ON `200714`, bins de draws casados): **paridade** — mediana −0.70 ms IC [−2.75, +2.65], p99 −1.00 ms IC [−4.50, +3.95], prep −0.15 ms IC [−0.70, +0.55], weighted bins +1.15/+0.16/+0.17 ms levemente a favor do baseline; o default continua OFF.
 - Nenhum código do Vodka foi copiado até agora; as propostas acima são pontos de partida para port com atribuição.
