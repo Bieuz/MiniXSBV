@@ -140,7 +140,6 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
-    Start { key: "weather_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_WEATHER_FIX") },
     Start {
         key: "fg_backend",
         store: Store::Menu,
@@ -374,7 +373,6 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
                         "display_mode"
                             | "hdr"
                             | "mfg_unlocker"
-                            | "weather_fix"
                             | "fg_backend"
                             | "fsr_version"
                             | "fsr_fg_version"
@@ -662,11 +660,6 @@ mod tests {
 
     #[test]
     fn user_facing_feature_toggles_are_exposed_in_starts() {
-        let weather = &STARTS[start("weather_fix").expect("weather_fix")];
-        assert_eq!(weather.values, OFF_ON);
-        assert_eq!(weather.first, Some("LARP_WEATHER_FIX"));
-        assert!(!live_now(weather));
-
         let fg_backend = &STARTS[start("fg_backend").expect("fg_backend")];
         assert_eq!(fg_backend.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "ngx", "streamline"]);
         assert_eq!(fg_backend.first, Some("LARP_FG_BACKEND"));

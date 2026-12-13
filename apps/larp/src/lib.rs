@@ -24,7 +24,6 @@ mod subrender;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;
-mod weather;
 mod ziplogs;
 
 mod embedded_shaders {

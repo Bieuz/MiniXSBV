@@ -275,7 +275,6 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::weather::install(&hash, image.base());
     // The mouse on the world map (supported build only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -805,7 +804,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("weather_fix", "LARP_WEATHER_FIX", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| match v {
             "ngx" => Some("ngx"),
             "streamline" => Some("streamline"),

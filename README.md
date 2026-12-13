@@ -103,7 +103,6 @@ Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE) and [`NOTICE`](
   - [`hawttawtyprincess/CNF-KittyGasm`](https://github.com/hawttawtyprincess/CNF-KittyGasm) — staged descriptor slot nulling on drop and scoping AMD PSO warmup caps strictly to RDNA 4 (`v2.1` branch).
   - [`JustNowaa/JustCity`](https://github.com/JustNowaa/JustCity) — non-`TIME_CRITICAL` title thread-priority clamping (`LARP_TITLE_PRIORITY_MAX`).
   - [`Praisser/DarlingLucia`](https://github.com/Praisser/DarlingLucia) — Streamline Frame Generation integration & pacing inspiration.
-  - [`sov87/larp-weather-fix`](https://github.com/sov87/larp-weather-fix) & `maxdoorman` (`larpcity/larp#3715`) — opt-in dynamic weather & season clock fixes (`LARP_WEATHER_FIX=1`).
   - [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), [`ReTerryDavis/ReVIctory`](https://github.com/ReTerryDavis/ReVIctory), and [`lobomfz/VIctory-xmem`](https://github.com/lobomfz/VIctory-xmem) — APU/DSP audio offloading, RT-off ambient lighting fallback foundations, and DualSense haptics integration.
   - [`Zelbrad/VIda-LARP`](https://github.com/Zelbrad/VIda-LARP) — per-run `LARP_SET_<KEY>` environment overrides.
   - [`VictoryX-dev/Revive`](https://github.com/VictoryX-dev/Revive) (`Szabolcs05`) — D3D12 Tight Alignment placed-texture VRAM optimization (`LARP_TIGHT_ALIGNMENT`).

@@ -81,7 +81,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.fixes", &["+weather_fix"]),
             ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
         ],
     ),
